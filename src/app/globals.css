@@ -1,12 +1,37 @@
 @import "tailwindcss";
 
 @theme inline {
-  --font-sans: var(--font-geist-sans);
+  --font-sans: var(--font-outfit);
   --font-mono: var(--font-geist-mono);
+  --color-ink: #121212;
+  --color-cream: #f5ece6;
+  --color-sand: #ede3db;
+  --color-coral: #f07d69;
+  --color-forest: #1d6b45;
+  --color-forest-deep: #134a30;
+  --color-mint: #a7c8bc;
+  --color-blush: #f9d9cf;
 }
 
 body {
-  background: #f6f4ee;
-  color: #1f2a24;
-  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+  background: #fffaf6;
+  color: #121212;
+  font-family: var(--font-outfit), system-ui, sans-serif;
+  letter-spacing: 0.01em;
 }
+
+::selection {
+  background: #a7c8bc;
+}
+
+@keyframes marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.marquee { animation: marquee 28s linear infinite; }
+
+@keyframes floaty {
+  0%, 100% { transform: translateY(0) rotate(-6deg); }
+  50% { transform: translateY(-10px) rotate(-3deg); }
+}
+.floaty { animation: floaty 6s ease-in-out infinite; }
