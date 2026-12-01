@@ -234,9 +234,10 @@ async function pollGmail(runId: string) {
   if (!invs.length) return 0;
   const creators = new Map((must(await db().from("gl_creators").select("creator_id,email").eq("run_id", runId)) as Creator[]).map((c) => [c.creator_id, c.email]));
   const sent = must(await db().from("gl_messages").select("invite_id,gmail_id").eq("run_id", runId).eq("direction", "OUT").not("gmail_id", "is", null)) as { invite_id: string; gmail_id: string }[];
-  // Replies already processed by any run, so one email is never handled twice.
+  // Every Message-ID we sent or already processed, across all runs: never handled twice, and our own
+  // outgoing copies (e.g. when a creator address is the connected inbox) are never read as replies.
   const known = new Set(
-    (must(await db().from("gl_messages").select("gmail_id").eq("direction", "IN").not("gmail_id", "is", null).gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString())) as { gmail_id: string }[]).map((m) => m.gmail_id),
+    (must(await db().from("gl_messages").select("gmail_id").not("gmail_id", "is", null).gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString())) as { gmail_id: string }[]).map((m) => m.gmail_id),
   );
   let found: Awaited<ReturnType<typeof fetchReplies>> = [];
   try {

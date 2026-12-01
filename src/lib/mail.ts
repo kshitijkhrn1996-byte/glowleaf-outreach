@@ -92,7 +92,12 @@ export async function fetchReplies(watches: ReplyWatch[], known: Set<string>): P
           const refs = [p.inReplyTo, ...(Array.isArray(p.references) ? p.references : p.references ? [p.references] : [])].filter(Boolean) as string[];
           const from = p.from?.value?.[0]?.address?.toLowerCase() || "";
           const answersUs = refs.some((r) => ours.has(r));
-          if (!answersUs && from !== w.creatorEmail.toLowerCase()) continue;
+          if (!answersUs) {
+            // A reply to one of our other emails (another invitation or upload) is not for this one.
+            if (refs.some((r) => known.has(r))) continue;
+            // Otherwise accept only mail from the creator's own address, never our own outgoing copies.
+            if (from !== w.creatorEmail.toLowerCase() || from === process.env.GMAIL_ADDRESS?.toLowerCase()) continue;
+          }
           const body = stripQuoted(p.text || "");
           if (body) found.push({ invite_id: w.invite_id, messageId: id, from, body, date });
         }
