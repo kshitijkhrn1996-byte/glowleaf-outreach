@@ -18,7 +18,6 @@ export const POST = handle(async (req) => {
 
 export const GET = handle(async () => {
   const runs = must(await db().from("gl_runs").select("id").eq("status", "ACTIVE")) as { id: string }[];
-  const results = [];
-  for (const r of runs) results.push(await tick(r.id, 0));
+  const results = await Promise.all(runs.map((r) => tick(r.id, 0).catch((e) => ({ run_id: r.id, error: String(e) }))));
   return json({ ok: true, results });
 });

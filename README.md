@@ -2,7 +2,7 @@
 
 Locks creator collaborations for Glowleaf Skincare. The brand manager uploads the campaign roster (Excel). The system emails every creator, negotiates within the approved fee, escalates out-of-brief requests to the manager, and sends one **Creator outreach summary** once every invitation is settled.
 
-**Stack:** Next.js 16 (App Router) + Tailwind · Supabase (Postgres) · Gemini (reply classification) · Gmail API via OAuth (optional; without it, emails are logged in the app).
+**Stack:** Next.js 16 (App Router) + Tailwind · Supabase (Postgres) · Gemini (reply classification) · Gmail over SMTP/IMAP with an app password (optional; without it, emails are logged in the app).
 
 ## How it decides
 
@@ -55,9 +55,8 @@ node scripts/e2e.mjs http://localhost:3000   # 31 end-to-end checks
 
 ### Gmail (optional)
 
-1. In Google Cloud, enable the Gmail API and create an OAuth client of type **Desktop app**.
-2. Put `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_ADDRESS` in `.env.local`.
-3. `node scripts/gmail-auth.mjs` and approve; it saves `GMAIL_REFRESH_TOKEN` to `.env.local`.
-4. Optional: `EMAIL_REDIRECT_TO=you@yourmail.com` sends every email to one safe inbox (useful because the test creators are `@example.com`).
+1. Turn on 2-Step Verification for the Google account, then create an app password at https://myaccount.google.com/apppasswords.
+2. Put `GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD` in `.env.local` (and in Vercel's environment variables).
+3. Optional: `EMAIL_REDIRECT_TO=you@yourmail.com` delivers every email to one safe inbox (useful because test creators are `@example.com`).
 
-With Gmail on, outreach goes out as real threads, and replies in those threads are picked up on each tick (every minute while the dashboard is open, plus a daily cron).
+Emails go out over Gmail SMTP from that account. Creator replies are read from its inbox over IMAP on every tick (every minute while the dashboard is open, plus a scheduled check) and matched to an invitation by the `[INV-xxx]` subject and the reply headers.

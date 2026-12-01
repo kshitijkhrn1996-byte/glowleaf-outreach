@@ -1,6 +1,6 @@
 import { db, must } from "./db";
 import { classifyReply, Analysis, SpecialRequest } from "./classify";
-import { sendEmail, gmailEnabled, newThreadMessages } from "./mail";
+import { sendEmail, gmailEnabled, fetchReplies } from "./mail";
 import type { ParsedRoster } from "./roster";
 
 // Timers (virtual minutes). One reminder after REMIND, then NO_RESPONSE after GIVE_UP more,
@@ -14,7 +14,7 @@ export type Inv = {
   run_id: string; invite_id: string; creator_id: string; campaign: string; deliverables: string;
   post_deadline: string; manager_email: string; status: string; offered_fee: number; final_fee: number | null;
   max_offered: boolean; clarification_asked: boolean; reminder_sent: boolean; awaiting_since: string | null;
-  escalation_reason: string | null; outcome_note: string | null; thread_id: string | null;
+  escalation_reason: string | null; outcome_note: string | null; thread_id: string | null; last_message_id?: string | null;
 };
 type Creator = { creator_id: string; name: string; email: string; standard_fee: number; max_fee: number };
 
@@ -68,14 +68,18 @@ async function logMessage(m: {
 }
 
 async function send(run: Run, inv: Inv | null, kind: string, to: string, subject: string, body: string) {
-  const r = await sendEmail({ to, subject, body, threadId: inv && kind !== "ESCALATION" ? inv.thread_id : null });
+  // Creator emails for one invitation form one conversation: thread_id holds the first Message-ID.
+  const inThread = !!inv && kind !== "ESCALATION";
+  const refs = inThread ? [...new Set([inv!.thread_id, inv!.last_message_id].filter(Boolean) as string[])] : [];
+  const r = await sendEmail({ to, subject, body, inReplyTo: inThread ? inv!.last_message_id : null, references: refs });
   await logMessage({
     run_id: run.id, invite_id: inv?.invite_id ?? null, direction: "OUT", kind, to_addr: to, subject, body,
-    gmail_id: r.gmailId, delivered: r.delivered, error: r.error,
+    gmail_id: r.messageId, delivered: r.delivered, error: r.error,
   });
-  if (inv && kind !== "ESCALATION" && r.threadId && !inv.thread_id) {
-    inv.thread_id = r.threadId;
-    must(await db().from("gl_invitations").update({ thread_id: r.threadId }).eq("run_id", run.id).eq("invite_id", inv.invite_id));
+  if (inThread && r.messageId) {
+    const patch = { thread_id: inv!.thread_id || r.messageId, last_message_id: r.messageId };
+    Object.assign(inv!, patch);
+    must(await db().from("gl_invitations").update(patch).eq("run_id", run.id).eq("invite_id", inv!.invite_id));
   }
 }
 
@@ -145,8 +149,17 @@ export async function handleReply(runId: string, inviteId: string, text: string,
     return { invite_id: inviteId, status: inv.status, action: "ignored: invitation already closed" };
   }
 
+  // Log (claim) the reply first; the unique index on inbound gmail_id stops a parallel inbox check
+  // from processing the same email twice.
+  const ins = await db().from("gl_messages")
+    .insert({ run_id: runId, invite_id: inviteId, direction: "IN", kind: "REPLY", from_addr: opts.from || c.email, body: text, gmail_id: opts.gmailId })
+    .select("id").single();
+  if (ins.error) {
+    if (ins.error.code === "23505") return { invite_id: inviteId, status: inv.status, action: "ignored: already processed" };
+    throw new Error(ins.error.message);
+  }
   const a = await classifyReply(text, { offeredFee: inv.offered_fee, deliverables: inv.deliverables, campaign: inv.campaign });
-  await logMessage({ run_id: runId, invite_id: inviteId, direction: "IN", kind: "REPLY", from_addr: opts.from || c.email, body: text, gmail_id: opts.gmailId, analysis: a });
+  must(await db().from("gl_messages").update({ analysis: a }).eq("id", ins.data.id));
 
   const action = await decide(run, inv, c, a, text);
   await finishIfDone(runId);
@@ -211,26 +224,50 @@ async function decide(run: Run, inv: Inv, c: Creator, a: Analysis, text: string)
 }
 
 // ---------- 3. timers + Gmail polling ----------
+const REPLY_BUDGET_MS = 35_000; // keeps a tick well inside Vercel's 60 s limit
+
 async function pollGmail(runId: string) {
   if (!gmailEnabled()) return 0;
-  const invs = must(await db().from("gl_invitations").select("invite_id,thread_id").eq("run_id", runId).eq("status", "OPEN").not("thread_id", "is", null)) as Inv[];
+  const started = Date.now();
+  const run = must(await db().from("gl_runs").select("created_at").eq("id", runId).single()) as { created_at: string };
+  const invs = must(await db().from("gl_invitations").select("invite_id,creator_id").eq("run_id", runId).eq("status", "OPEN").not("thread_id", "is", null)) as Inv[];
   if (!invs.length) return 0;
+  const creators = new Map((must(await db().from("gl_creators").select("creator_id,email").eq("run_id", runId)) as Creator[]).map((c) => [c.creator_id, c.email]));
+  const sent = must(await db().from("gl_messages").select("invite_id,gmail_id").eq("run_id", runId).eq("direction", "OUT").not("gmail_id", "is", null)) as { invite_id: string; gmail_id: string }[];
+  // Replies already processed by any run, so one email is never handled twice.
   const known = new Set(
-    (must(await db().from("gl_messages").select("gmail_id").eq("run_id", runId).not("gmail_id", "is", null)) as { gmail_id: string }[]).map((m) => m.gmail_id),
+    (must(await db().from("gl_messages").select("gmail_id").eq("direction", "IN").not("gmail_id", "is", null).gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString())) as { gmail_id: string }[]).map((m) => m.gmail_id),
   );
-  let n = 0;
-  for (const i of invs) {
-    try {
-      for (const m of await newThreadMessages(i.thread_id!, known)) {
-        if (!m.body) continue;
-        known.add(m.id);
-        await handleReply(runId, i.invite_id, m.body, { from: m.from, gmailId: m.id });
-        n++;
-      }
-    } catch (e) {
-      console.error(`Gmail poll ${i.invite_id}:`, e instanceof Error ? e.message : e);
-    }
+  let found: Awaited<ReturnType<typeof fetchReplies>> = [];
+  try {
+    found = await fetchReplies(
+      invs.map((i) => ({ invite_id: i.invite_id, creatorEmail: creators.get(i.creator_id) || "", ourIds: sent.filter((m) => m.invite_id === i.invite_id).map((m) => m.gmail_id), since: new Date(run.created_at) })),
+      known,
+    );
+  } catch (e) {
+    console.error("Inbox check failed:", e instanceof Error ? e.message : e);
+    return 0;
   }
+  // Different invitations are independent, so handle them in parallel; replies to the same
+  // invitation stay in order. Stop starting new replies after the time budget: anything left
+  // is untouched in the inbox and gets picked up by the next check.
+  const deadline = started + REPLY_BUDGET_MS;
+  const byInvite = new Map<string, typeof found>();
+  for (const m of found) byInvite.set(m.invite_id, [...(byInvite.get(m.invite_id) || []), m]);
+  let n = 0;
+  await Promise.all(
+    [...byInvite.values()].map(async (list) => {
+      for (const m of list) {
+        if (Date.now() > deadline) return;
+        try {
+          await handleReply(runId, m.invite_id, m.body, { from: m.from, gmailId: m.messageId });
+          n++;
+        } catch (e) {
+          console.error(`Reply ${m.invite_id}:`, e instanceof Error ? e.message : e);
+        }
+      }
+    }),
+  );
   return n;
 }
 
